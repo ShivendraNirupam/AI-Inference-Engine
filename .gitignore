@@ -1,0 +1,19 @@
+# Build output
+build/
+
+# Python
+.venv/
+__pycache__/
+
+# Models (too large for GitHub)
+models/
+*.gguf
+*.safetensors
+
+# Files made by the tests
+*.bin
+tok_test.txt
+
+# Editor
+.vscode/
+.cache/
