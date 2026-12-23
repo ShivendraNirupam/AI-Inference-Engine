@@ -6,6 +6,30 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(BUILD_GPU "Build the CUDA engine instead of the CPU one" OFF)
+
+if(BUILD_GPU)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    set(CMAKE_CUDA_ARCHITECTURES 86)
+    find_package(CUDAToolkit REQUIRED)
+    add_compile_options($<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>)
+
+    add_library(common STATIC src/gguf.cpp src/mapped_file.cpp src/tokenizer.cpp)
+    target_include_directories(common PUBLIC include)
+
+    add_library(gpu_engine_core STATIC src/gpu/weights.cpp)
+    target_link_libraries(gpu_engine_core PUBLIC common CUDA::cudart)
+
+    add_executable(gpu_bench tools/gpu_bench.cu)
+    target_include_directories(gpu_bench PRIVATE include)
+
+    add_executable(gpu_load_test tools/gpu_load_test.cpp)
+    target_link_libraries(gpu_load_test PRIVATE gpu_engine_core)
+    return()
+endif()
+
 # include(cmake/Dependencies.cmake)   # back in Phase 2
 
 file(GLOB CPU_ENGINE_SOURCES CONFIGURE_DEPENDS

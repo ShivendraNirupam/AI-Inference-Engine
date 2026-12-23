@@ -1,0 +1,10 @@
+^C:\USERS\SNSM1\ONEDRIVE\DESKTOP\_ROOT\PROGRAMMING\LLM_INFERENCE\CMAKELISTS.TXT
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/snsm1/OneDrive/Desktop/_root/programming/llm_inference -BC:/Users/snsm1/OneDrive/Desktop/_root/programming/llm_inference/build-gpu --check-stamp-file C:/Users/snsm1/OneDrive/Desktop/_root/programming/llm_inference/build-gpu/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
