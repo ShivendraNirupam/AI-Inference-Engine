@@ -102,6 +102,20 @@
       <PreprocessorDefinitions>%(PreprocessorDefinitions);WIN32;_DEBUG;_WINDOWS;CMAKE_INTDIR=\"Debug\"</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
+    <CudaCompile>
+      <Include>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(Include)</Include>
+      <Defines>%(Defines);_WINDOWS;CMAKE_INTDIR="Debug"</Defines>
+      <AdditionalOptions>%(AdditionalOptions) -std=c++20 --generate-code=arch=compute_86,code=[compute_86,sm_86] -Xcompiler="/EHsc -Zi -Ob0"</AdditionalOptions>
+      <CodeGeneration></CodeGeneration>
+      <CompileOut>$(IntDir)%(Filename).obj</CompileOut>
+      <CudaRuntime>Static</CudaRuntime>
+      <GPUDebugInfo>false</GPUDebugInfo>
+      <Optimization>Od</Optimization>
+      <Runtime>MDd</Runtime>
+      <RuntimeChecks>RTC1</RuntimeChecks>
+      <TargetMachinePlatform>64</TargetMachinePlatform>
+      <UseHostInclude>false</UseHostInclude>
+    </CudaCompile>
     <Midl>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
@@ -144,6 +158,19 @@
       <PreprocessorDefinitions>%(PreprocessorDefinitions);WIN32;_WINDOWS;NDEBUG;CMAKE_INTDIR=\"Release\"</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
+    <CudaCompile>
+      <Include>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(Include)</Include>
+      <Defines>%(Defines);_WINDOWS;NDEBUG;CMAKE_INTDIR="Release"</Defines>
+      <AdditionalOptions>%(AdditionalOptions) -std=c++20 --generate-code=arch=compute_86,code=[compute_86,sm_86] -Xcompiler="/EHsc -Ob2"</AdditionalOptions>
+      <CodeGeneration></CodeGeneration>
+      <CompileOut>$(IntDir)%(Filename).obj</CompileOut>
+      <CudaRuntime>Static</CudaRuntime>
+      <GPUDebugInfo>false</GPUDebugInfo>
+      <Optimization>O2</Optimization>
+      <Runtime>MD</Runtime>
+      <TargetMachinePlatform>64</TargetMachinePlatform>
+      <UseHostInclude>false</UseHostInclude>
+    </CudaCompile>
     <Midl>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
@@ -186,6 +213,19 @@
       <PreprocessorDefinitions>%(PreprocessorDefinitions);WIN32;_WINDOWS;NDEBUG;CMAKE_INTDIR=\"MinSizeRel\"</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
+    <CudaCompile>
+      <Include>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(Include)</Include>
+      <Defines>%(Defines);_WINDOWS;NDEBUG;CMAKE_INTDIR="MinSizeRel"</Defines>
+      <AdditionalOptions>%(AdditionalOptions) -std=c++20 --generate-code=arch=compute_86,code=[compute_86,sm_86] -Xcompiler="/EHsc -Ob1"</AdditionalOptions>
+      <CodeGeneration></CodeGeneration>
+      <CompileOut>$(IntDir)%(Filename).obj</CompileOut>
+      <CudaRuntime>Static</CudaRuntime>
+      <GPUDebugInfo>false</GPUDebugInfo>
+      <Optimization>O1</Optimization>
+      <Runtime>MD</Runtime>
+      <TargetMachinePlatform>64</TargetMachinePlatform>
+      <UseHostInclude>false</UseHostInclude>
+    </CudaCompile>
     <Midl>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
@@ -227,6 +267,19 @@
       <PreprocessorDefinitions>%(PreprocessorDefinitions);WIN32;_WINDOWS;NDEBUG;CMAKE_INTDIR=\"RelWithDebInfo\"</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
+    <CudaCompile>
+      <Include>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(Include)</Include>
+      <Defines>%(Defines);_WINDOWS;NDEBUG;CMAKE_INTDIR="RelWithDebInfo"</Defines>
+      <AdditionalOptions>%(AdditionalOptions) -std=c++20 --generate-code=arch=compute_86,code=[compute_86,sm_86] -Xcompiler="/EHsc -Zi -Ob1"</AdditionalOptions>
+      <CodeGeneration></CodeGeneration>
+      <CompileOut>$(IntDir)%(Filename).obj</CompileOut>
+      <CudaRuntime>Static</CudaRuntime>
+      <GPUDebugInfo>false</GPUDebugInfo>
+      <Optimization>O2</Optimization>
+      <Runtime>MD</Runtime>
+      <TargetMachinePlatform>64</TargetMachinePlatform>
+      <UseHostInclude>false</UseHostInclude>
+    </CudaCompile>
     <Midl>
       <AdditionalIncludeDirectories>C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\include\cccl;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
@@ -302,6 +355,7 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\src\gpu\weights.cpp" />
+    <CudaCompile Include="..\src\gpu\kernel.cu" />
   </ItemGroup>
   <ItemGroup />
   <ItemGroup>

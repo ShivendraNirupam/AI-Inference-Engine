@@ -6,6 +6,11 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <CudaCompile Include="..\src\gpu\kernel.cu">
+      <Filter>Source Files</Filter>
+    </CudaCompile>
+  </ItemGroup>
+  <ItemGroup>
     <CustomBuild Include="C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\CMakeLists.txt" />
   </ItemGroup>
   <ItemGroup>

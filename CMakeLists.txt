@@ -19,8 +19,11 @@ if(BUILD_GPU)
     add_library(common STATIC src/gguf.cpp src/mapped_file.cpp src/tokenizer.cpp)
     target_include_directories(common PUBLIC include)
 
-    add_library(gpu_engine_core STATIC src/gpu/weights.cpp)
+    add_library(gpu_engine_core STATIC src/gpu/weights.cpp src/gpu/kernel.cu)
     target_link_libraries(gpu_engine_core PUBLIC common CUDA::cudart)
+
+    add_executable(test_gpu_kernels tools/test_gpu_kernel.cpp)
+    target_link_libraries(test_gpu_kernels PRIVATE gpu_engine_core)
 
     add_executable(gpu_bench tools/gpu_bench.cu)
     target_include_directories(gpu_bench PRIVATE include)

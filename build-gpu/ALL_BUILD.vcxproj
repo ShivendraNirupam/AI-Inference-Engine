@@ -191,6 +191,10 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Project>{F48FFE72-ECA3-3792-9725-005D72ADA546}</Project>
       <Name>gpu_load_test</Name>
     </ProjectReference>
+    <ProjectReference Include="C:\Users\snsm1\OneDrive\Desktop\_root\programming\llm_inference\build-gpu\test_gpu_kernels.vcxproj">
+      <Project>{57B05E9D-433C-33AE-A03F-6287574634B1}</Project>
+      <Name>test_gpu_kernels</Name>
+    </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
