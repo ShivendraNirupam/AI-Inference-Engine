@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <random>
 #include <vector>
+#include <cuda_fp16.h>
 
 static std::mt19937 rng(42);
 
@@ -130,6 +131,78 @@ static void bench_matvec(int rows, int cols) {
     CUDA_CHECK(cudaEventDestroy(stop));
 }
 
+static void test_attention(int len) {
+    const int heads = 16, kv_heads = 8, hd = 128, max_len = 64;
+    const auto q = random_vec(heads * hd);
+    const auto kc = random_vec(static_cast<size_t>(kv_heads) * max_len * hd);
+    const auto vc = random_vec(static_cast<size_t>(kv_heads) * max_len * hd);
+
+    std::vector<float> ref(heads * hd);
+    for (int h = 0; h < heads; ++h) {
+        const int kv = h / (heads / kv_heads);
+        std::vector<double> p(len);
+        double m = -1e300, sum = 0;
+        for (int s = 0; s < len; ++s) {
+            double dot = 0;
+            for (int i = 0; i < hd; ++i)
+                dot += static_cast<double>(q[h * hd + i]) * kc[(static_cast<size_t>(kv) * max_len + s) * hd + i];
+            p[s] = dot / std::sqrt(static_cast<double>(hd));
+            m = std::max(m, p[s]);
+        }
+        for (double& x : p) { x = std::exp(x - m); sum += x; }
+        for (int i = 0; i < hd; ++i) {
+            double acc = 0;
+            for (int s = 0; s < len; ++s) acc += p[s] * vc[(static_cast<size_t>(kv) * max_len + s) * hd + i];
+            ref[h * hd + i] = static_cast<float>(acc / sum);
+        }
+    }
+
+    DeviceBuffer dq = upload(q), dk = upload(kc), dv = upload(vc), dout(heads * hd * sizeof(float));
+    gpu::attention(dq.as<float>(), dk.as<float>(), dv.as<float>(), dout.as<float>(),
+                   len, max_len, heads, kv_heads, hd);
+    char name[64];
+    std::snprintf(name, sizeof(name), "attention, %d positions", len);
+    check(name, download(dout, ref.size()), ref);
+}
+
+static void test_argmax(int n, int tie_at) {
+    auto x = random_vec(n);
+    int expected = static_cast<int>(std::max_element(x.begin(), x.end()) - x.begin());
+    if (tie_at >= 0 && tie_at != expected) {           // add a tie later in the array
+        const int later = std::max(expected, tie_at), earlier = std::min(expected, tie_at);
+        x[later] = x[earlier] = x[expected];
+        expected = earlier;                            // the first one must win
+    }
+    DeviceBuffer dx = upload(x), sv(gpu::kArgmaxBlocks * sizeof(float));
+    DeviceBuffer si(gpu::kArgmaxBlocks * sizeof(int)), out(sizeof(int));
+    gpu::argmax(dx.as<float>(), n, sv.as<float>(), si.as<int>(), out.as<int>());
+    int got = -1;
+    CUDA_CHECK(cudaMemcpy(&got, out.as(), sizeof(int), cudaMemcpyDeviceToHost));
+    const bool pass = got == expected;
+    ok = ok && pass;
+    std::printf("argmax n=%-7d tie=%-6d got %d, expected %d  %s\n",
+                n, tie_at, got, expected, pass ? "ok" : "WRONG");
+}
+
+static void test_matvec_f16(int rows, int cols) {
+    auto W = random_vec(static_cast<size_t>(rows) * cols);
+    for (float& w : W) w = __half2float(__float2half(w));    // the values FP16 can store
+    const auto x = random_vec(cols);
+    std::vector<float> ref(rows);
+    for (int r = 0; r < rows; ++r) {
+        double s = 0;
+        for (int c = 0; c < cols; ++c) s += static_cast<double>(W[static_cast<size_t>(r) * cols + c]) * x[c];
+        ref[r] = static_cast<float>(s);
+    }
+    DeviceBuffer dW32 = upload(W), dx = upload(x), dy(rows * sizeof(float));
+    DeviceBuffer dW16(W.size() * sizeof(__half));
+    gpu::f32_to_f16(dW32.as<float>(), dW16.as<__half>(), W.size());
+    gpu::matvec(dW16.as<__half>(), dx.as<float>(), dy.as<float>(), rows, cols);
+    char name[64];
+    std::snprintf(name, sizeof(name), "matvec f16 %d x %d", rows, cols);
+    check(name, download(dy, rows), ref);
+}
+
 int main() {
     test_matvec(64, 1024);
     test_matvec(3072, 1024);
@@ -142,6 +215,15 @@ int main() {
     test_rope(16, 128, 1500);
     test_elementwise(3072);
     test_elementwise(1001);
+    test_attention(1);
+    test_attention(5);
+    test_attention(64);
+    test_argmax(151936, -1);
+    test_argmax(151936, 150000);     // tie: the earlier position must win
+    test_argmax(100, -1);
+    test_matvec_f16(3072, 1024);
+    test_matvec_f16(1024, 3072);
+    test_matvec_f16(37, 1001);       // odd size: slow path
     std::printf(ok ? "PASS\n\n" : "FAIL\n\n");
 
     bench_matvec(1024, 1024);       // attn_k, attn_v

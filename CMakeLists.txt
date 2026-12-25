@@ -16,11 +16,20 @@ if(BUILD_GPU)
     find_package(CUDAToolkit REQUIRED)
     add_compile_options($<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>)
 
+
     add_library(common STATIC src/gguf.cpp src/mapped_file.cpp src/tokenizer.cpp)
     target_include_directories(common PUBLIC include)
 
-    add_library(gpu_engine_core STATIC src/gpu/weights.cpp src/gpu/kernel.cu)
+    # GPU
+
+    add_library(gpu_engine_core STATIC src/gpu/weights.cpp src/gpu/kernel.cu src/gpu/model.cpp)
     target_link_libraries(gpu_engine_core PUBLIC common CUDA::cudart)
+
+    add_executable(gpu_chat tools/gpu_chat.cpp)
+    target_link_libraries(gpu_chat PRIVATE gpu_engine_core)
+
+    add_executable(gpu_engine src/gpu/main.cpp)
+    target_link_libraries(gpu_engine PRIVATE gpu_engine_core)
 
     add_executable(test_gpu_kernels tools/test_gpu_kernel.cpp)
     target_link_libraries(test_gpu_kernels PRIVATE gpu_engine_core)
@@ -28,12 +37,15 @@ if(BUILD_GPU)
     add_executable(gpu_bench tools/gpu_bench.cu)
     target_include_directories(gpu_bench PRIVATE include)
 
+    add_executable(gpu_perplexity tools/gpu_perplexity.cpp)
+    target_link_libraries(gpu_perplexity PRIVATE gpu_engine_core)
+
     add_executable(gpu_load_test tools/gpu_load_test.cpp)
     target_link_libraries(gpu_load_test PRIVATE gpu_engine_core)
     return()
 endif()
 
-# include(cmake/Dependencies.cmake)   # back in Phase 2
+# CPU
 
 file(GLOB CPU_ENGINE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"

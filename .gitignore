@@ -18,3 +18,4 @@ tok_test.txt
 # Editor
 .vscode/
 .cache/
+build-gpu/
