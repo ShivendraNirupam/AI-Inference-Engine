@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include <cstring>
+#include <algorithm>
 
 GpuModel::GpuModel(const GgufFile& g, int max_len, bool half)
     : max_len_(max_len), half_(half), w_(g, half) {
@@ -86,11 +87,82 @@ GpuModel::GpuModel(const GgufFile& g, int max_len, bool half)
     next_ = DeviceBuffer(sizeof(int));
     host_logits_ = PinnedBuffer(static_cast<size_t>(cfg_.vocab) * sizeof(float));
     host_next_ = PinnedBuffer(sizeof(int));
+
+    // Batch-sized buffers for the prompt. The start position sits after the last row.
+    const size_t B = kBatch;
+    px_ = floats(B * d + 4);
+    pstage_ = PinnedBuffer((B * d + 4) * sizeof(float));
+    ph_ = floats(B * d);
+    pq_ = floats(B * qd);  pk_ = floats(B * kd);  pv_ = floats(B * kd);  patt_ = floats(B * qd);
+    pa_ = floats(B * f);   pb_ = floats(B * f);
 }
 
 GpuModel::~GpuModel() {
     if (graph_) cudaGraphExecDestroy(graph_);
     if (stream_) cudaStreamDestroy(stream_);
+}
+
+void GpuModel::prefill(const std::vector<int32_t>& tokens) {
+    if (tokens.empty()) throw std::runtime_error("no tokens");
+    if (len_ + static_cast<int>(tokens.size()) > max_len_) throw std::runtime_error("KV cache is full");
+    for (size_t i = 0; i < tokens.size(); i += kBatch) {
+        const int n = static_cast<int>(std::min<size_t>(kBatch, tokens.size() - i));
+        prefill_chunk(tokens.data() + i, n);
+    }
+}
+
+void GpuModel::prefill_chunk(const int32_t* tokens, int n) {
+    const int d = cfg_.dim, f = cfg_.ffn_dim, hd = cfg_.head_dim;
+    const int nh = cfg_.n_heads, nkv = cfg_.n_kv_heads, qd = nh * hd, kd = nkv * hd;
+    const float eps = cfg_.rms_eps, theta = cfg_.rope_theta;
+    const size_t layer_cache = static_cast<size_t>(nkv) * max_len_ * hd;
+    const size_t pos_at = static_cast<size_t>(kBatch) * d;
+    cudaStream_t s = stream_;
+
+    // Fill the staging buffer once the previous work has finished with it
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    float* st = pstage_.as<float>();
+    for (int t = 0; t < n; ++t) {
+        if (tokens[t] < 0 || tokens[t] >= cfg_.vocab) throw std::runtime_error("token id out of range");
+        std::memcpy(st + static_cast<size_t>(t) * d, embd_ + static_cast<size_t>(tokens[t]) * d,
+                    d * sizeof(float));
+    }
+    *reinterpret_cast<int*>(st + pos_at) = len_;
+    CUDA_CHECK(cudaMemcpyAsync(px_.as(), st, static_cast<size_t>(n) * d * sizeof(float),
+                               cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(px_.as<float>() + pos_at, st + pos_at, sizeof(int),
+                               cudaMemcpyHostToDevice, s));
+
+    float* x = px_.as<float>();
+    const int* pos = reinterpret_cast<const int*>(x + pos_at);
+    float *h = ph_.as<float>(), *q = pq_.as<float>(), *k = pk_.as<float>(), *v = pv_.as<float>();
+    float *att = patt_.as<float>(), *a = pa_.as<float>(), *b = pb_.as<float>();
+
+    for (int i = 0; i < cfg_.n_layers; ++i) {
+        const GpuLayer& l = layers_[i];
+        float* kc = kv_.as<float>() + (2ull * i) * layer_cache;
+        float* vc = kc + layer_cache;
+
+        gpu::rms_norm(x, l.attn_norm, h, n, d, eps, s);                 // n rows at once
+        gpu::gemm(h, l.q, q, n, qd, d, half_, false, s);
+        gpu::gemm(h, l.k, k, n, kd, d, half_, false, s);
+        gpu::gemm(h, l.v, v, n, kd, d, half_, false, s);
+        gpu::qk_norm_rope_store(q, k, v, l.q_norm, l.k_norm, kc, vc, pos,
+                                nh, nkv, hd, max_len_, n, theta, eps, s);
+        gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, n, s);
+        gpu::gemm(att, l.o, x, n, d, qd, half_, true, s);               // x += ...
+
+        gpu::rms_norm(x, l.ffn_norm, h, n, d, eps, s);
+        gpu::gemm(h, l.gate, a, n, f, d, half_, false, s);
+        gpu::gemm(h, l.up, b, n, f, d, half_, false, s);
+        gpu::silu_mul(a, b, n * f, s);
+        gpu::gemm(a, l.down, x, n, d, f, half_, true, s);
+    }
+
+    // Only the last token's logits are needed
+    gpu::rms_norm(x + static_cast<size_t>(n - 1) * d, out_norm_, h, 1, d, eps, s);
+    mv(output_, h, logits_.as<float>(), cfg_.vocab, d);
+    len_ += n;
 }
 
 void GpuModel::mv(const void* W, const float* x, float* y, int rows, int cols) const {
@@ -155,8 +227,8 @@ void GpuModel::enqueue() {
             const gpu::MatvecJob qkv[3] = {{l.q, q, qd}, {l.k, k, kd}, {l.v, v, kd}};
             gpu::matvec_multi(qkv, 3, h, d, half_, false, s);
             gpu::qk_norm_rope_store(q, k, v, l.q_norm, l.k_norm, kc, vc, pos,
-                                    nh, nkv, hd, max_len_, theta, eps, s);
-            gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, s);
+                                    nh, nkv, hd, max_len_, 1, theta, eps, s);
+            gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, 1, s);
             const gpu::MatvecJob o{l.o, x, d};
             gpu::matvec_multi(&o, 1, att, qd, half_, true, s);       // x += o * att
 
@@ -176,7 +248,7 @@ void GpuModel::enqueue() {
             gpu::rope(q, nh, hd, pos, theta, s);
             gpu::rope(k, nkv, hd, pos, theta, s);
             gpu::store_kv(k, v, kc, vc, nkv, hd, pos, max_len_, s);
-            gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, s);
+            gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, 1, s);
             mv(l.o, att, h, d, qd);
             gpu::add(x, h, d, s);
 

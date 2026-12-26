@@ -71,11 +71,12 @@ namespace {
                                      const float* __restrict__ v_cache,
                                      float* __restrict__ out, const int* pos_ptr, int max_len,
                                      int head_dim, int group, float scale) {
-        extern __shared__ float scores[];            // sized for max_len
-        const int len = *pos_ptr + 1;
-        const int h = blockIdx.x, kv = h / group;
+        extern __shared__ float scores[];
+        const int h = blockIdx.x, t = blockIdx.y, kv = h / group;
+        const int len = *pos_ptr + t + 1;                   // causal: itself and everything before
+        const size_t row = static_cast<size_t>(t) * gridDim.x * head_dim;   // token t's heads
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
-        const float* qh = q + static_cast<size_t>(h) * head_dim;
+        const float* qh = q + row + static_cast<size_t>(h) * head_dim;
         const float* kh = k_cache + static_cast<size_t>(kv) * max_len * head_dim;
         const float* vh = v_cache + static_cast<size_t>(kv) * max_len * head_dim;
 
@@ -105,7 +106,7 @@ namespace {
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
             float acc = 0.0f;
             for (int s = 0; s < len; ++s) acc += scores[s] * vh[static_cast<size_t>(s) * head_dim + d];
-            out[static_cast<size_t>(h) * head_dim + d] = acc * inv;
+            out[row + static_cast<size_t>(h) * head_dim + d] = acc * inv;
         }
     }
 
@@ -282,18 +283,20 @@ namespace {
         if (lane == 0) out[row] = g / (1.0f + expf(-g)) * u;
     }
 
-    // One block per head: blocks 0..heads-1 are query heads, the rest are KV heads
     __global__ void qk_norm_rope_store_kernel(float* q, const float* k, const float* v,
                                               const float* q_norm, const float* k_norm,
                                               float* k_cache, float* v_cache, const int* pos_ptr,
-                                              int heads, int head_dim, int max_len,
+                                              int heads, int kv_heads, int head_dim, int max_len,
                                               float theta, float eps) {
-        __shared__ float buf[256];                     // the normalised head
-        const int b = blockIdx.x;
+        __shared__ float buf[256];
+        const int b = blockIdx.x, t = blockIdx.y;          // head, token in the batch
         const bool is_q = b < heads;
         const int head = is_q ? b : b - heads;
-        const int pos = *pos_ptr;
-        const float* src = (is_q ? q : k) + static_cast<size_t>(head) * head_dim;
+        const int pos = *pos_ptr + t;
+        float* qt = q + static_cast<size_t>(t) * heads * head_dim;        // this token's q
+        const float* kt = k + static_cast<size_t>(t) * kv_heads * head_dim;
+        const float* vt = v + static_cast<size_t>(t) * kv_heads * head_dim;
+        const float* src = (is_q ? qt : kt) + static_cast<size_t>(head) * head_dim;
         const float* w = is_q ? q_norm : k_norm;
 
         // RMSNorm into shared memory
@@ -304,7 +307,7 @@ namespace {
         __syncthreads();
 
         // RoPE, written to q in place, or to the cache for k
-        float* dst = is_q ? q + static_cast<size_t>(head) * head_dim
+        float* dst = is_q ? qt + static_cast<size_t>(head) * head_dim
                           : k_cache + (static_cast<size_t>(head) * max_len + pos) * head_dim;
         const int half = head_dim / 2;
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
@@ -318,10 +321,63 @@ namespace {
 
         // Values only need copying into the cache
         if (!is_q) {
-            const float* vs = v + static_cast<size_t>(head) * head_dim;
+            const float* vs = vt + static_cast<size_t>(head) * head_dim;
             float* vd = v_cache + (static_cast<size_t>(head) * max_len + pos) * head_dim;
             for (int i = threadIdx.x; i < head_dim; i += blockDim.x) vd[i] = vs[i];
         }
+    }
+
+    constexpr int TM = 32, TN = 64, TK = 32;   // tile: tokens, rows, columns per step
+
+    __device__ __forceinline__ float to_float(float v) { return v; }
+    __device__ __forceinline__ float to_float(__half v) { return __half2float(v); }
+
+    // Each block computes a TM x TN tile of Y; each of its 256 threads computes 2 x 4 of it
+    template <typename T, bool ADD>
+    __global__ void gemm_kernel(const float* __restrict__ X, const T* __restrict__ W,
+                                float* __restrict__ Y, int tokens, int rows, int cols) {
+        __shared__ float Xs[TM][TK + 1];       // +1 spreads rows across memory banks
+        __shared__ float Ws[TN][TK + 1];
+        const int tid = threadIdx.x;
+        const int tx = tid % 16, ty = tid / 16;            // 16 x 16 threads
+        const int t0 = blockIdx.y * TM, r0 = blockIdx.x * TN;
+        float acc[2][4] = {};
+
+        for (int k0 = 0; k0 < cols; k0 += TK) {
+            // Load both tiles; neighbouring threads read neighbouring columns
+            for (int i = tid; i < TM * TK; i += blockDim.x) {
+                const int tt = i / TK, kk = i % TK, t = t0 + tt, c = k0 + kk;
+                Xs[tt][kk] = (t < tokens && c < cols) ? X[static_cast<size_t>(t) * cols + c] : 0.0f;
+            }
+            for (int i = tid; i < TN * TK; i += blockDim.x) {
+                const int rr = i / TK, kk = i % TK, r = r0 + rr, c = k0 + kk;
+                Ws[rr][kk] = (r < rows && c < cols) ? to_float(W[static_cast<size_t>(r) * cols + c]) : 0.0f;
+            }
+            __syncthreads();
+
+            // Each value read from shared memory feeds several sums
+            #pragma unroll 8
+            for (int kk = 0; kk < TK; ++kk) {
+                const float a0 = Xs[ty * 2][kk], a1 = Xs[ty * 2 + 1][kk];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float b = Ws[tx * 4 + j][kk];
+                    acc[0][j] += a0 * b;
+                    acc[1][j] += a1 * b;
+                }
+            }
+            __syncthreads();                               // before the tiles are overwritten
+        }
+
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 4; ++j) {
+                const int t = t0 + ty * 2 + i, r = r0 + tx * 4 + j;
+                if (t < tokens && r < rows) {
+                    float* p = &Y[static_cast<size_t>(t) * rows + r];
+                    if constexpr (ADD) *p += acc[i][j];
+                    else *p = acc[i][j];
+                }
+            }
     }
 }
 
@@ -376,19 +432,6 @@ namespace gpu {
         CUDA_CHECK(cudaGetLastError());
     }
 
-    void qk_norm_rope_store(float* q, const float* k, const float* v,
-                            const float* q_norm, const float* k_norm,
-                            float* k_cache, float* v_cache, const int* pos,
-                            int heads, int kv_heads, int head_dim, int max_len,
-                            float theta, float eps, cudaStream_t s) {
-        if (head_dim > 256) {
-            std::fprintf(stderr, "qk_norm_rope_store: head_dim above 256\n");
-            std::exit(1);
-        }
-        qk_norm_rope_store_kernel<<<heads + kv_heads, 128, 0, s>>>(
-            q, k, v, q_norm, k_norm, k_cache, v_cache, pos, heads, head_dim, max_len, theta, eps);
-        CUDA_CHECK(cudaGetLastError());
-    }
 
     void rms_norm(const float* x, const float* w, float* y, int rows, int n, float eps, cudaStream_t s) {
         const int threads = n >= 256 ? 256 : 128;
@@ -444,6 +487,52 @@ namespace gpu {
 
     void f32_to_f16(const float* in, __half* out, size_t n, cudaStream_t s) {
         f32_to_f16_kernel<<<1024, 256, 0, s>>>(in, out, n);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void gemm(const float* X, const void* W, float* Y, int tokens, int rows, int cols,
+              bool half, bool add, cudaStream_t s) {
+        const dim3 grid((rows + TN - 1) / TN, (tokens + TM - 1) / TM);
+        if (half) {
+            const __half* w = static_cast<const __half*>(W);
+            if (add) gemm_kernel<__half, true><<<grid, 256, 0, s>>>(X, w, Y, tokens, rows, cols);
+            else     gemm_kernel<__half, false><<<grid, 256, 0, s>>>(X, w, Y, tokens, rows, cols);
+        } else {
+            const float* w = static_cast<const float*>(W);
+            if (add) gemm_kernel<float, true><<<grid, 256, 0, s>>>(X, w, Y, tokens, rows, cols);
+            else     gemm_kernel<float, false><<<grid, 256, 0, s>>>(X, w, Y, tokens, rows, cols);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void qk_norm_rope_store(float* q, const float* k, const float* v,
+                            const float* q_norm, const float* k_norm,
+                            float* k_cache, float* v_cache, const int* pos,
+                            int heads, int kv_heads, int head_dim, int max_len, int tokens,
+                            float theta, float eps, cudaStream_t s) {
+        if (head_dim > 256) {
+            std::fprintf(stderr, "qk_norm_rope_store: head_dim above 256\n");
+            std::exit(1);
+        }
+        const dim3 grid(heads + kv_heads, tokens);
+        qk_norm_rope_store_kernel<<<grid, 128, 0, s>>>(q, k, v, q_norm, k_norm, k_cache, v_cache,
+                                                       pos, heads, kv_heads, head_dim, max_len,
+                                                       theta, eps);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void attention(const float* q, const float* k_cache, const float* v_cache, float* out,
+                   const int* pos, int max_len, int heads, int kv_heads, int head_dim, int tokens,
+                   cudaStream_t s) {
+        const size_t shared = static_cast<size_t>(max_len) * sizeof(float);
+        if (shared > 48 * 1024) {
+            std::fprintf(stderr, "attention: max_len %d is too large\n", max_len);
+            std::exit(1);
+        }
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const dim3 grid(heads, tokens);
+        attention_kernel<<<grid, 128, shared, s>>>(q, k_cache, v_cache, out, pos, max_len,
+                                                   head_dim, heads / kv_heads, scale);
         CUDA_CHECK(cudaGetLastError());
     }
 }

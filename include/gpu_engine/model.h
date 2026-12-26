@@ -34,7 +34,10 @@ public:
     const GpuConfig& config() const { return cfg_; }
     size_t weight_bytes() const { return w_.bytes(); }
     size_t cache_bytes() const { return kv_.size(); }
-    void use_fused(bool on) { fused_ = on; }      
+    void use_fused(bool on) { fused_ = on; }    
+    
+    static constexpr int kBatch = 128;              // prompt tokens per chunk
+    void prefill(const std::vector<int32_t>& tokens);   // the whole prompt, in chunks
 
 private:
     GpuConfig cfg_{};
@@ -61,4 +64,8 @@ private:
     DeviceBuffer step_;                            // embedding row, then the position (int)
     PinnedBuffer staging_;                         // the same layout, filled by the CPU
     void mv(const void* W, const float* x, float* y, int rows, int cols) const;
+
+    void prefill_chunk(const int32_t* tokens, int n);
+    DeviceBuffer px_, ph_, pq_, pk_, pv_, patt_, pa_, pb_;   // batch-sized buffers
+    PinnedBuffer pstage_;                                     // embedding rows, then the start position
 };

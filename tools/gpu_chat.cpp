@@ -92,7 +92,8 @@ int main(int argc, char** argv) {
                 std::printf("[conversation is full, use /clear]\n");
                 continue;
             }
-            for (int32_t id : ids) model.forward(id);
+            
+            model.prefill(ids);
 
             std::string pending;
             int count = 0;

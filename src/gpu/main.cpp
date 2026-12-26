@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
         bool half = false;
         bool graph = true;
         bool fused = true;
+        bool by_token = false;
         std::vector<int32_t> prompt;
         for (int i = 3; i < argc; ++i) {
             const std::string a = argv[i];
@@ -29,6 +30,7 @@ int main(int argc, char** argv) {
             else if (a == "--f16") half = true;
             else if (a == "--no-graph") graph = false;
             else if (a == "--unfused") fused = false;
+            else if (a == "--by-token") by_token = true;
             else prompt.push_back(std::stoi(a));
         }
 
@@ -45,9 +47,10 @@ int main(int argc, char** argv) {
         std::printf("weights %s: %zu MB on the GPU\n", half ? "FP16" : "FP32", model.weight_bytes() >> 20);
         const int vocab = model.config().vocab;
 
-        // Prompt, one token at a time
+        // Prompt: in batches, or one token at a time for comparison
         const auto t0 = Clock::now();
-        for (int32_t t : prompt) model.forward(t);
+        if (by_token) for (int32_t t : prompt) model.forward(t);
+        else model.prefill(prompt);
         const float* z = model.logits();
         const std::chrono::duration<double> pre = Clock::now() - t0;
 
@@ -81,8 +84,9 @@ int main(int argc, char** argv) {
         for (int32_t id : out) std::printf("%d ", id);
         std::printf("\nnext token chosen on the %s, graph %s, %s\n", host ? "CPU" : "GPU",
                     graph ? "on" : "off", fused ? "fused" : "unfused");
-        std::printf("prompt: %zu tokens, %.1f ms per token\n",
-                    prompt.size(), 1000 * pre.count() / prompt.size());
+        std::printf("prompt: %zu tokens, %.2f ms per token, %.0f tok/s (%s)\n", prompt.size(),
+                    1000 * pre.count() / prompt.size(), prompt.size() / pre.count(),
+                    by_token ? "one at a time" : "batched");
         if (n_new > 1)
             std::printf("decode: %d tokens, %.2f ms per token, %.1f tok/s\n",
                         n_new - 1, 1000 * dec.count() / (n_new - 1), (n_new - 1) / dec.count());

@@ -167,7 +167,7 @@ static void test_attention(int len) {
     DeviceBuffer dq = upload(q), dk = upload(kc), dv = upload(vc), dout(heads * hd * sizeof(float));
     DeviceBuffer dpos = upload_int(len - 1);
     gpu::attention(dq.as<float>(), dk.as<float>(), dv.as<float>(), dout.as<float>(),
-                   dpos.as<int>(), max_len, heads, kv_heads, hd);
+                   dpos.as<int>(), max_len, heads, kv_heads, hd, 1);
     char name[64];
     std::snprintf(name, sizeof(name), "attention, %d positions", len);
     check(name, download(dout, ref.size()), ref);
@@ -301,7 +301,7 @@ static void test_qk_fused(int pos) {
     DeviceBuffer kc2 = upload(std::vector<float>(cache, 0.0f)), vc2 = upload(std::vector<float>(cache, 0.0f));
     gpu::qk_norm_rope_store(q2.as<float>(), k2.as<float>(), dv.as<float>(), dqw.as<float>(),
                             dkw.as<float>(), kc2.as<float>(), vc2.as<float>(), dpos.as<int>(),
-                            nh, nkv, hd, max_len, theta, eps);
+                            nh, nkv, hd, max_len, 1, theta, eps);
 
     char name[64];
     std::snprintf(name, sizeof(name), "fused q, pos %d", pos);
@@ -310,6 +310,87 @@ static void test_qk_fused(int pos) {
     check(name, download(kc2, cache), download(kc1, cache));
     std::snprintf(name, sizeof(name), "fused v cache, pos %d", pos);
     check(name, download(vc2, cache), download(vc1, cache));
+}
+
+// GEMM against the matvec, run once per token
+static void test_gemm(int T, int rows, int cols, bool half, bool add) {
+    auto W = random_vec(static_cast<size_t>(rows) * cols);
+    if (half) for (float& w : W) w = __half2float(__float2half(w));
+    const auto X = random_vec(static_cast<size_t>(T) * cols);
+    const auto y0 = random_vec(static_cast<size_t>(T) * rows);
+    DeviceBuffer dW = upload(W), dW16(W.size() * sizeof(__half)), dX = upload(X);
+    DeviceBuffer dY = upload(y0), dy1(rows * sizeof(float));
+    const void* wp = dW.as();
+    if (half) { gpu::f32_to_f16(dW.as<float>(), dW16.as<__half>(), W.size()); wp = dW16.as(); }
+
+    gpu::gemm(dX.as<float>(), wp, dY.as<float>(), T, rows, cols, half, add);
+
+    std::vector<float> ref(static_cast<size_t>(T) * rows);
+    for (int t = 0; t < T; ++t) {
+        const float* xt = dX.as<float>() + static_cast<size_t>(t) * cols;
+        if (half) gpu::matvec(dW16.as<__half>(), xt, dy1.as<float>(), rows, cols);
+        else gpu::matvec(dW.as<float>(), xt, dy1.as<float>(), rows, cols);
+        const auto r = download(dy1, rows);
+        for (int i = 0; i < rows; ++i)
+            ref[static_cast<size_t>(t) * rows + i] = r[i] + (add ? y0[static_cast<size_t>(t) * rows + i] : 0.0f);
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "gemm %d x %d x %d%s%s", T, rows, cols,
+                  half ? " f16" : "", add ? " add" : "");
+    check(name, download(dY, ref.size()), ref);
+}
+
+// Batched causal attention against one call per token
+static void test_attention_batch(int start, int T) {
+    const int nh = 16, nkv = 8, hd = 128, max_len = 256;
+    const auto q = random_vec(static_cast<size_t>(T) * nh * hd);
+    const auto kc = random_vec(static_cast<size_t>(nkv) * max_len * hd);
+    const auto vc = random_vec(kc.size());
+    DeviceBuffer dq = upload(q), dk = upload(kc), dv = upload(vc);
+    DeviceBuffer dout(q.size() * sizeof(float)), dref(q.size() * sizeof(float));
+    DeviceBuffer dstart = upload_int(start);
+
+    gpu::attention(dq.as<float>(), dk.as<float>(), dv.as<float>(), dout.as<float>(),
+                   dstart.as<int>(), max_len, nh, nkv, hd, T);
+    for (int t = 0; t < T; ++t) {
+        DeviceBuffer dp = upload_int(start + t);
+        const size_t off = static_cast<size_t>(t) * nh * hd;
+        gpu::attention(dq.as<float>() + off, dk.as<float>(), dv.as<float>(), dref.as<float>() + off,
+                       dp.as<int>(), max_len, nh, nkv, hd, 1);
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "attention batch start %d, %d tokens", start, T);
+    check(name, download(dout, q.size()), download(dref, q.size()));
+}
+
+// Batched fused norm/RoPE/store against one call per token
+static void test_qk_batch(int start, int T) {
+    const int nh = 16, nkv = 8, hd = 128, max_len = 256;
+    const float theta = 1000000.0f, eps = 1e-6f;
+    const auto q = random_vec(static_cast<size_t>(T) * nh * hd);
+    const auto k = random_vec(static_cast<size_t>(T) * nkv * hd), v = random_vec(k.size());
+    const auto qw = random_vec(hd), kw = random_vec(hd);
+    const size_t cache = static_cast<size_t>(nkv) * max_len * hd;
+    const std::vector<float> zeros(cache, 0.0f);
+    DeviceBuffer dqw = upload(qw), dkw = upload(kw), dk = upload(k), dv = upload(v);
+
+    DeviceBuffer q1 = upload(q), kc1 = upload(zeros), vc1 = upload(zeros), dstart = upload_int(start);
+    gpu::qk_norm_rope_store(q1.as<float>(), dk.as<float>(), dv.as<float>(), dqw.as<float>(),
+                            dkw.as<float>(), kc1.as<float>(), vc1.as<float>(), dstart.as<int>(),
+                            nh, nkv, hd, max_len, T, theta, eps);
+
+    DeviceBuffer q2 = upload(q), kc2 = upload(zeros), vc2 = upload(zeros);
+    for (int t = 0; t < T; ++t) {
+        DeviceBuffer dp = upload_int(start + t);
+        gpu::qk_norm_rope_store(q2.as<float>() + static_cast<size_t>(t) * nh * hd,
+                                dk.as<float>() + static_cast<size_t>(t) * nkv * hd,
+                                dv.as<float>() + static_cast<size_t>(t) * nkv * hd,
+                                dqw.as<float>(), dkw.as<float>(), kc2.as<float>(), vc2.as<float>(),
+                                dp.as<int>(), nh, nkv, hd, max_len, 1, theta, eps);
+    }
+    check("qk batch: q", download(q1, q.size()), download(q2, q.size()));
+    check("qk batch: k cache", download(kc1, cache), download(kc2, cache));
+    check("qk batch: v cache", download(vc1, cache), download(vc2, cache));
 }
 
 
@@ -339,6 +420,14 @@ int main() {
     test_gate_up_silu(true);
     test_qk_fused(0);
     test_qk_fused(37);
+    test_gemm(128, 2048, 1024, false, false);
+    test_gemm(128, 1024, 3072, true, true);
+    test_gemm(37, 100, 1000, true, false);       // sizes that don't fill whole tiles
+    test_gemm(1, 3072, 1024, false, false);
+    test_attention_batch(0, 20);
+    test_attention_batch(50, 33);
+    test_qk_batch(0, 5);
+    test_qk_batch(40, 17);
     std::printf(ok ? "PASS\n\n" : "FAIL\n\n");
 
     bench_matvec(1024, 1024);       // attn_k, attn_v
