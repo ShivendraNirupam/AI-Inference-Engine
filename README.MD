@@ -231,3 +231,9 @@ scripts/              Python checks against Hugging Face
 - Both engines quantize or convert the weights each time they start
 - The GPU engine keeps the embedding table on the CPU and doesn't use tensor cores yet, so it reads prompts much more slowly than llama.cpp
 - GPU quantization (int8, int4) isn't implemented yet; the CPU engine has it
+
+## License
+
+The code is released under the [MIT License](LICENSE).
+
+The Qwen3-0.6B model is not included in this repository. It is released by the Qwen team under the Apache 2.0 license; see its [Hugging Face page](https://huggingface.co/Qwen/Qwen3-0.6B).
