@@ -13,23 +13,35 @@ using Clock = std::chrono::steady_clock;
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: gpu_engine <model.gguf> <new tokens> [--host] <token ids...>\n");
+        std::fprintf(stderr, "usage: gpu_engine <model.gguf> <new tokens> [--f16] [--host] [--no-graph] <token ids...>\n");
         return 1;
     }
     try {
         const int n_new = std::stoi(argv[2]);
         bool host = false;
         bool half = false;
+        bool graph = true;
+        bool fused = true;
         std::vector<int32_t> prompt;
         for (int i = 3; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--host") host = true;
             else if (a == "--f16") half = true;
+            else if (a == "--no-graph") graph = false;
+            else if (a == "--unfused") fused = false;
             else prompt.push_back(std::stoi(a));
         }
 
         GgufFile g(argv[1]);
         GpuModel model(g, 2048, half);
+        model.use_graph(graph);
+        // Warm up: give the GPU time to raise its clock before anything is timed
+        for (int i = 0; i < 300; ++i) {
+            if (model.len() == 2047) model.reset();
+            model.forward(prompt[0]);
+            if (i % 50 == 49) model.argmax();            // waits for the GPU now and then
+        }
+        model.reset();
         std::printf("weights %s: %zu MB on the GPU\n", half ? "FP16" : "FP32", model.weight_bytes() >> 20);
         const int vocab = model.config().vocab;
 
@@ -67,7 +79,8 @@ int main(int argc, char** argv) {
         const std::chrono::duration<double> dec = Clock::now() - t1;
 
         for (int32_t id : out) std::printf("%d ", id);
-        std::printf("\nnext token chosen on the %s\n", host ? "CPU" : "GPU");
+        std::printf("\nnext token chosen on the %s, graph %s, %s\n", host ? "CPU" : "GPU",
+                    graph ? "on" : "off", fused ? "fused" : "unfused");
         std::printf("prompt: %zu tokens, %.1f ms per token\n",
                     prompt.size(), 1000 * pre.count() / prompt.size());
         if (n_new > 1)

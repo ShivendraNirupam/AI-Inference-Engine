@@ -55,7 +55,8 @@ namespace {
     // One thread per value: writes keys and values into each head's area of the cache
     __global__ void store_kv_kernel(const float* k, const float* v, float* k_cache,
                                     float* v_cache, int kv_heads, int head_dim,
-                                    int pos, int max_len) {
+                                    const int* pos_ptr, int max_len) {
+        const int pos = *pos_ptr;
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= kv_heads * head_dim) return;
         const int h = idx / head_dim, d = idx % head_dim;
@@ -68,9 +69,10 @@ namespace {
     __global__ void attention_kernel(const float* __restrict__ q,
                                      const float* __restrict__ k_cache,
                                      const float* __restrict__ v_cache,
-                                     float* __restrict__ out, int len, int max_len,
+                                     float* __restrict__ out, const int* pos_ptr, int max_len,
                                      int head_dim, int group, float scale) {
-        extern __shared__ float scores[];            // len floats, sized at launch
+        extern __shared__ float scores[];            // sized for max_len
+        const int len = *pos_ptr + 1;
         const int h = blockIdx.x, kv = h / group;
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
         const float* qh = q + static_cast<size_t>(h) * head_dim;
@@ -107,29 +109,6 @@ namespace {
         }
     }
 
-    __global__ void matvec_kernel(const float* __restrict__ W, const float* __restrict__ x, 
-                                  float* __restrict__ y, int rows, int cols) {
-
-        const int lane = threadIdx.x % 32;
-        const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-        if (row >= rows) return;
-
-        const float* w = W + static_cast<size_t>(row) * cols;
-        float sum = 0.0f;
-        if (cols % 4 == 0) {
-            const float4* w4 = reinterpret_cast<const float4*>(w);
-            const float4* x4 = reinterpret_cast<const float4*>(x);
-            for(int i = lane; i < cols / 4; i += 32) {
-                const float4 a = w4[i], b = x4[i];
-                sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-            }
-        } else {
-            for (int i  = lane; i < cols; i += 32) sum += w[i] * x[i];
-        }
-        sum = warp_sum(sum);
-        if (lane == 0) y[row] = sum;
-    }
-
     __global__ void rms_norm_kernel(const float* x, const float* w, float* y, int n, float eps) {
         const float* xr = x + static_cast<size_t>(blockIdx.x) * n;
         float* yr = y + static_cast<size_t>(blockIdx.x) * n;
@@ -141,7 +120,8 @@ namespace {
         for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * scale * w[i];
     }
 
-    __global__ void rope_kernel(float* x, int heads, int head_dim, int pos, float theta) {
+    __global__ void rope_kernel(float* x, int heads, int head_dim, const int* pos_ptr, float theta) {
+        const int pos = *pos_ptr;
         const int half = head_dim / 2;
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if(idx >= heads * half) return;
@@ -214,16 +194,34 @@ namespace {
         if (threadIdx.x == 0) *out = idx;
     }
    
-    __global__ void matvec_f16_kernel(const __half* __restrict__ W, const float* __restrict__ x,
-                                      float* __restrict__ y, int rows, int cols) {
-        const int lane = threadIdx.x % 32;
-        const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-        if (row >= rows) return;
+    __global__ void f32_to_f16_kernel(const float* in, __half* out, size_t n) {
+        const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
+        for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += step)
+            out[i] = __float2half(in[i]);        
+    }
 
-        const __half* w = W + static_cast<size_t>(row) * cols;
+        // This lane's share of one row's dot product (not yet added across the warp)
+    __device__ __forceinline__ float row_dot(const float* __restrict__ w, const float* __restrict__ x,
+                                             int cols, int lane) {
+        float sum = 0.0f;
+        if (cols % 4 == 0) {
+            const float4* w4 = reinterpret_cast<const float4*>(w);
+            const float4* x4 = reinterpret_cast<const float4*>(x);
+            for (int i = lane; i < cols / 4; i += 32) {
+                const float4 a = w4[i], b = x4[i];
+                sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+        } else {
+            for (int i = lane; i < cols; i += 32) sum += w[i] * x[i];
+        }
+        return sum;
+    }
+
+    __device__ __forceinline__ float row_dot(const __half* __restrict__ w, const float* __restrict__ x,
+                                             int cols, int lane) {
         float sum = 0.0f;
         if (cols % 8 == 0) {
-            const uint4* w8 = reinterpret_cast<const uint4*>(w);       // 16 bytes = 8 weights
+            const uint4* w8 = reinterpret_cast<const uint4*>(w);
             const float4* x4 = reinterpret_cast<const float4*>(x);
             for (int i = lane; i < cols / 8; i += 32) {
                 const uint4 raw = w8[i];
@@ -237,21 +235,158 @@ namespace {
         } else {
             for (int i = lane; i < cols; i += 32) sum += __half2float(w[i]) * x[i];
         }
-        sum = warp_sum(sum);
-        if (lane == 0) y[row] = sum;
+        return sum;
     }
 
-    __global__ void f32_to_f16_kernel(const float* in, __half* out, size_t n) {
-        const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
-        for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += step)
-            out[i] = __float2half(in[i]);        
+    // Kernel arguments are copied when launched, so this list is also safe in a graph
+    struct Jobs3 {
+        const void* W[3];
+        float* y[3];
+        int rows[3];
+        int n;
+    };
+
+    // One warp per row, counting rows across all the jobs in order
+    template <typename T, bool ADD>
+    __global__ void matvec_multi_kernel(Jobs3 jobs, const float* __restrict__ x, int cols) {
+        const int lane = threadIdx.x % 32;
+        int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+
+        // Fixed indices only, so the job list stays in fast parameter memory
+        const void* W;
+        float* y;
+        const int end0 = jobs.rows[0], end1 = end0 + jobs.rows[1], end2 = end1 + jobs.rows[2];
+        if (row < end0)      { W = jobs.W[0]; y = jobs.y[0]; }
+        else if (row < end1) { W = jobs.W[1]; y = jobs.y[1]; row -= end0; }
+        else if (row < end2) { W = jobs.W[2]; y = jobs.y[2]; row -= end1; }
+        else return;                                   // past the last row
+
+        const T* w = static_cast<const T*>(W) + static_cast<size_t>(row) * cols;
+        const float sum = warp_sum(row_dot(w, x, cols, lane));
+        if (lane == 0) {
+            if constexpr (ADD) y[row] += sum;          // residual added in place
+            else y[row] = sum;
+        }
+    }
+
+    // A warp computes row r of both gate and up, then combines them
+    template <typename T>
+    __global__ void gate_up_silu_kernel(const T* gate, const T* up, const float* __restrict__ x,
+                                        float* __restrict__ out, int rows, int cols) {
+        const int lane = threadIdx.x % 32;
+        const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (row >= rows) return;
+        const size_t off = static_cast<size_t>(row) * cols;
+        const float g = warp_sum(row_dot(gate + off, x, cols, lane));
+        const float u = warp_sum(row_dot(up + off, x, cols, lane));
+        if (lane == 0) out[row] = g / (1.0f + expf(-g)) * u;
+    }
+
+    // One block per head: blocks 0..heads-1 are query heads, the rest are KV heads
+    __global__ void qk_norm_rope_store_kernel(float* q, const float* k, const float* v,
+                                              const float* q_norm, const float* k_norm,
+                                              float* k_cache, float* v_cache, const int* pos_ptr,
+                                              int heads, int head_dim, int max_len,
+                                              float theta, float eps) {
+        __shared__ float buf[256];                     // the normalised head
+        const int b = blockIdx.x;
+        const bool is_q = b < heads;
+        const int head = is_q ? b : b - heads;
+        const int pos = *pos_ptr;
+        const float* src = (is_q ? q : k) + static_cast<size_t>(head) * head_dim;
+        const float* w = is_q ? q_norm : k_norm;
+
+        // RMSNorm into shared memory
+        float squares = 0.0f;
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) squares += src[i] * src[i];
+        const float scale = rsqrtf(block_sum(squares) / head_dim + eps);
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) buf[i] = src[i] * scale * w[i];
+        __syncthreads();
+
+        // RoPE, written to q in place, or to the cache for k
+        float* dst = is_q ? q + static_cast<size_t>(head) * head_dim
+                          : k_cache + (static_cast<size_t>(head) * max_len + pos) * head_dim;
+        const int half = head_dim / 2;
+        for (int i = threadIdx.x; i < half; i += blockDim.x) {
+            const float freq = powf(theta, -2.0f * i / head_dim);
+            float s, c;
+            sincosf(pos * freq, &s, &c);
+            const float a = buf[i], bb = buf[i + half];
+            dst[i] = a * c - bb * s;
+            dst[i + half] = a * s + bb * c;
+        }
+
+        // Values only need copying into the cache
+        if (!is_q) {
+            const float* vs = v + static_cast<size_t>(head) * head_dim;
+            float* vd = v_cache + (static_cast<size_t>(head) * max_len + pos) * head_dim;
+            for (int i = threadIdx.x; i < head_dim; i += blockDim.x) vd[i] = vs[i];
+        }
     }
 }
 
 namespace gpu {
+    void matvec_multi(const MatvecJob* jobs, int n_jobs, const float* x, int cols,
+                      bool half, bool add, cudaStream_t s) {
+        if (n_jobs < 1 || n_jobs > 3) {
+            std::fprintf(stderr, "matvec_multi: 1 to 3 jobs\n");
+            std::exit(1);
+        }
+        Jobs3 j{};
+        int total = 0;
+        for (int i = 0; i < n_jobs; ++i) {
+            j.W[i] = jobs[i].W;
+            j.y[i] = jobs[i].y;
+            j.rows[i] = jobs[i].rows;
+            total += jobs[i].rows;
+        }
+        j.n = n_jobs;
+        const int threads = 256, blocks = blocks_for(total, threads / 32);
+        if (half) {
+            if (add) matvec_multi_kernel<__half, true><<<blocks, threads, 0, s>>>(j, x, cols);
+            else     matvec_multi_kernel<__half, false><<<blocks, threads, 0, s>>>(j, x, cols);
+        } else {
+            if (add) matvec_multi_kernel<float, true><<<blocks, threads, 0, s>>>(j, x, cols);
+            else     matvec_multi_kernel<float, false><<<blocks, threads, 0, s>>>(j, x, cols);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     void matvec(const float* W, const float* x, float* y, int rows, int cols, cudaStream_t s) {
-        const int threads = 256, rows_per_block = threads / 32;
-        matvec_kernel<<<blocks_for(rows, rows_per_block), threads, 0, s>>>(W, x, y, rows, cols);
+        const MatvecJob job{W, y, rows};
+        matvec_multi(&job, 1, x, cols, false, false, s);
+    }
+
+    void matvec(const __half* W, const float* x, float* y, int rows, int cols, cudaStream_t s) {
+        const MatvecJob job{W, y, rows};
+        matvec_multi(&job, 1, x, cols, true, false, s);
+    }
+
+    void gate_up_silu(const void* gate, const void* up, const float* x, float* out,
+                      int rows, int cols, bool half, cudaStream_t s) {
+        const int threads = 256, blocks = blocks_for(rows, threads / 32);
+        if (half)
+            gate_up_silu_kernel<<<blocks, threads, 0, s>>>(static_cast<const __half*>(gate),
+                                                           static_cast<const __half*>(up),
+                                                           x, out, rows, cols);
+        else
+            gate_up_silu_kernel<<<blocks, threads, 0, s>>>(static_cast<const float*>(gate),
+                                                           static_cast<const float*>(up),
+                                                           x, out, rows, cols);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void qk_norm_rope_store(float* q, const float* k, const float* v,
+                            const float* q_norm, const float* k_norm,
+                            float* k_cache, float* v_cache, const int* pos,
+                            int heads, int kv_heads, int head_dim, int max_len,
+                            float theta, float eps, cudaStream_t s) {
+        if (head_dim > 256) {
+            std::fprintf(stderr, "qk_norm_rope_store: head_dim above 256\n");
+            std::exit(1);
+        }
+        qk_norm_rope_store_kernel<<<heads + kv_heads, 128, 0, s>>>(
+            q, k, v, q_norm, k_norm, k_cache, v_cache, pos, heads, head_dim, max_len, theta, eps);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -261,7 +396,7 @@ namespace gpu {
         CUDA_CHECK(cudaGetLastError());
     }
 
-    void rope(float* x, int heads, int head_dim, int pos, float theta, cudaStream_t s) {
+    void rope(float* x, int heads, int head_dim, const int* pos, float theta, cudaStream_t s) {
         const int pairs = heads * head_dim / 2;
         rope_kernel<<<blocks_for(pairs, 256), 256, 0, s>>>(x, heads, head_dim, pos, theta);
         CUDA_CHECK(cudaGetLastError());
@@ -278,7 +413,7 @@ namespace gpu {
     }
 
     void store_kv(const float* k, const float* v, float* k_cache, float* v_cache,
-                  int kv_heads, int head_dim, int pos, int max_len, cudaStream_t s) {
+                  int kv_heads, int head_dim, const int* pos, int max_len, cudaStream_t s) {
         const int n = kv_heads * head_dim;
         store_kv_kernel<<<blocks_for(n, 256), 256, 0, s>>>(k, v, k_cache, v_cache,
                                                            kv_heads, head_dim, pos, max_len);
@@ -286,14 +421,15 @@ namespace gpu {
     }
 
     void attention(const float* q, const float* k_cache, const float* v_cache, float* out,
-                   int len, int max_len, int heads, int kv_heads, int head_dim, cudaStream_t s) {
-        const size_t shared = static_cast<size_t>(len) * sizeof(float);
+                   const int* pos, int max_len, int heads, int kv_heads, int head_dim,
+                   cudaStream_t s) {
+        const size_t shared = static_cast<size_t>(max_len) * sizeof(float);   // fixed size
         if (shared > 48 * 1024) {
-            std::fprintf(stderr, "attention: %d positions is too many\n", len);
+            std::fprintf(stderr, "attention: max_len %d is too large\n", max_len);
             std::exit(1);
         }
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        attention_kernel<<<heads, 128, shared, s>>>(q, k_cache, v_cache, out, len, max_len,
+        attention_kernel<<<heads, 128, shared, s>>>(q, k_cache, v_cache, out, pos, max_len,
                                                     head_dim, heads / kv_heads, scale);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -303,12 +439,6 @@ namespace gpu {
         argmax_partial_kernel<<<kArgmaxBlocks, 256, 0, s>>>(x, n, scratch_v, scratch_i);
         CUDA_CHECK(cudaGetLastError());
         argmax_final_kernel<<<1, 64, 0, s>>>(scratch_v, scratch_i, kArgmaxBlocks, out);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    void matvec(const __half* W, const float* x, float* y, int rows, int cols, cudaStream_t s) {
-        const int threads = 256, rows_per_block = threads / 32;
-        matvec_f16_kernel<<<blocks_for(rows, rows_per_block), threads, 0, s>>>(W, x, y, rows, cols);
         CUDA_CHECK(cudaGetLastError());
     }
 

@@ -2,6 +2,7 @@
 #include "gpu_engine/kernel.h"
 #include <stdexcept>
 #include <string>
+#include <cstring>
 
 GpuModel::GpuModel(const GgufFile& g, int max_len, bool half)
     : max_len_(max_len), half_(half), w_(g, half) {
@@ -70,7 +71,13 @@ GpuModel::GpuModel(const GgufFile& g, int max_len, bool half)
     kv_ = DeviceBuffer(cache);
 
     auto floats = [](uint64_t n) { return DeviceBuffer(n * sizeof(float)); };
-    x_ = floats(d);   h_ = floats(d);
+
+     // The embedding row and the position travel together, in one copy
+    const size_t step_bytes = d * sizeof(float) + sizeof(int);
+    step_ = DeviceBuffer(step_bytes);
+    staging_ = PinnedBuffer(step_bytes);
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    h_ = floats(d);
     q_ = floats(qd);  k_ = floats(kd);  v_ = floats(kd);  att_ = floats(qd);
     a_ = floats(f);   b_ = floats(f);
     logits_ = floats(cfg_.vocab);
@@ -81,72 +88,122 @@ GpuModel::GpuModel(const GgufFile& g, int max_len, bool half)
     host_next_ = PinnedBuffer(sizeof(int));
 }
 
+GpuModel::~GpuModel() {
+    if (graph_) cudaGraphExecDestroy(graph_);
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
 void GpuModel::mv(const void* W, const float* x, float* y, int rows, int cols) const {
-    if (half_) gpu::matvec(static_cast<const __half*>(W), x, y, rows, cols);
-    else gpu::matvec(static_cast<const float*>(W), x, y, rows, cols);
+    if (half_) gpu::matvec(static_cast<const __half*>(W), x, y, rows, cols, stream_);
+    else gpu::matvec(static_cast<const float*>(W), x, y, rows, cols, stream_);
 }
 
 void GpuModel::forward(int32_t token) {
     if (len_ >= max_len_) throw std::runtime_error("KV cache is full");
     if (token < 0 || token >= cfg_.vocab) throw std::runtime_error("token id out of range");
+    const int d = cfg_.dim;
 
+    // Wait until the previous token has finished with the staging buffer
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    float* st = staging_.as<float>();
+    std::memcpy(st, embd_ + static_cast<size_t>(token) * d, d * sizeof(float));
+    *reinterpret_cast<int*>(st + d) = len_;          // the position goes after the row
+
+    if (use_graph_) {
+        if (!graph_) capture();
+        CUDA_CHECK(cudaGraphLaunch(graph_, stream_));
+    } else {
+        enqueue();
+    }
+    ++len_;
+}
+
+void GpuModel::capture() {
+    cudaGraph_t graph;
+    CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+    enqueue();                                       // recorded, not run
+    CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&graph_, graph, 0));
+    CUDA_CHECK(cudaGraphDestroy(graph));             // the prepared copy is all we need
+}
+
+void GpuModel::enqueue() {
     const int d = cfg_.dim, f = cfg_.ffn_dim, hd = cfg_.head_dim;
     const int nh = cfg_.n_heads, nkv = cfg_.n_kv_heads, qd = nh * hd, kd = nkv * hd;
     const float eps = cfg_.rms_eps, theta = cfg_.rope_theta;
-    const int pos = len_;
     const size_t layer_cache = static_cast<size_t>(nkv) * max_len_ * hd;
+    cudaStream_t s = stream_;
 
-    float *x = x_.as<float>(), *h = h_.as<float>();
+    float* x = step_.as<float>();
+    const int* pos = reinterpret_cast<const int*>(x + d);
+    float *h = h_.as<float>();
     float *q = q_.as<float>(), *k = k_.as<float>(), *v = v_.as<float>(), *att = att_.as<float>();
     float *a = a_.as<float>(), *b = b_.as<float>();
 
-    // The embedding row is the only data sent from the CPU
-    CUDA_CHECK(cudaMemcpy(x, embd_ + static_cast<size_t>(token) * d, d * sizeof(float),
-                          cudaMemcpyHostToDevice));
+    // The staging buffer always has the same address, so this copy can be recorded
+    CUDA_CHECK(cudaMemcpyAsync(step_.as(), staging_.as(), step_.size(),
+                               cudaMemcpyHostToDevice, s));
 
     for (int i = 0; i < cfg_.n_layers; ++i) {
         const GpuLayer& l = layers_[i];
         float* kc = kv_.as<float>() + (2ull * i) * layer_cache;
         float* vc = kc + layer_cache;
 
-        // Attention block
-        gpu::rms_norm(x, l.attn_norm, h, 1, d, eps);
-        mv(l.q, h, q, qd, d);
-        mv(l.k, h, k, kd, d);
-        mv(l.v, h, v, kd, d);
-        gpu::rms_norm(q, l.q_norm, q, nh, hd, eps);     // each head is one row
-        gpu::rms_norm(k, l.k_norm, k, nkv, hd, eps);
-        gpu::rope(q, nh, hd, pos, theta);
-        gpu::rope(k, nkv, hd, pos, theta);
-        gpu::store_kv(k, v, kc, vc, nkv, hd, pos, max_len_);
-        gpu::attention(q, kc, vc, att, pos + 1, max_len_, nh, nkv, hd);
-        mv(l.o, att, h, d, qd);
-        gpu::add(x, h, d);
+        if (fused_) {
+            // Attention block: 5 launches instead of 12
+            gpu::rms_norm(x, l.attn_norm, h, 1, d, eps, s);
+            const gpu::MatvecJob qkv[3] = {{l.q, q, qd}, {l.k, k, kd}, {l.v, v, kd}};
+            gpu::matvec_multi(qkv, 3, h, d, half_, false, s);
+            gpu::qk_norm_rope_store(q, k, v, l.q_norm, l.k_norm, kc, vc, pos,
+                                    nh, nkv, hd, max_len_, theta, eps, s);
+            gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, s);
+            const gpu::MatvecJob o{l.o, x, d};
+            gpu::matvec_multi(&o, 1, att, qd, half_, true, s);       // x += o * att
 
-        // Feed-forward block
-        gpu::rms_norm(x, l.ffn_norm, h, 1, d, eps);
-        mv(l.gate, h, a, f, d);
-        mv(l.up, h, b, f, d);
-        gpu::silu_mul(a, b, f);
-        mv(l.down, a, h, d, f);
-        gpu::add(x, h, d);
+            // Feed-forward block: 3 launches instead of 6
+            gpu::rms_norm(x, l.ffn_norm, h, 1, d, eps, s);
+            gpu::gate_up_silu(l.gate, l.up, h, a, f, d, half_, s);
+            const gpu::MatvecJob down{l.down, x, d};
+            gpu::matvec_multi(&down, 1, a, f, half_, true, s);       // x += down * a
+        } else {
+            // The 6b sequence: 18 launches per layer
+            gpu::rms_norm(x, l.attn_norm, h, 1, d, eps, s);
+            mv(l.q, h, q, qd, d);
+            mv(l.k, h, k, kd, d);
+            mv(l.v, h, v, kd, d);
+            gpu::rms_norm(q, l.q_norm, q, nh, hd, eps, s);
+            gpu::rms_norm(k, l.k_norm, k, nkv, hd, eps, s);
+            gpu::rope(q, nh, hd, pos, theta, s);
+            gpu::rope(k, nkv, hd, pos, theta, s);
+            gpu::store_kv(k, v, kc, vc, nkv, hd, pos, max_len_, s);
+            gpu::attention(q, kc, vc, att, pos, max_len_, nh, nkv, hd, s);
+            mv(l.o, att, h, d, qd);
+            gpu::add(x, h, d, s);
+
+            gpu::rms_norm(x, l.ffn_norm, h, 1, d, eps, s);
+            mv(l.gate, h, a, f, d);
+            mv(l.up, h, b, f, d);
+            gpu::silu_mul(a, b, f, s);
+            mv(l.down, a, h, d, f);
+            gpu::add(x, h, d, s);
+        }
     }
-
-    gpu::rms_norm(x, out_norm_, h, 1, d, eps);
+    gpu::rms_norm(x, out_norm_, h, 1, d, eps, s);
     mv(output_, h, logits_.as<float>(), cfg_.vocab, d);
-    ++len_;
 }
 
 const float* GpuModel::logits() {
-    CUDA_CHECK(cudaMemcpy(host_logits_.as(), logits_.as(), host_logits_.size(),
-                          cudaMemcpyDeviceToHost));                
+    CUDA_CHECK(cudaMemcpyAsync(host_logits_.as(), logits_.as(), host_logits_.size(),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
     return host_logits_.as<float>();
 }
 
 int32_t GpuModel::argmax() {
     gpu::argmax(logits_.as<float>(), cfg_.vocab, argmax_v_.as<float>(), argmax_i_.as<int>(),
-                next_.as<int>());
-    CUDA_CHECK(cudaMemcpy(host_next_.as(), next_.as(), sizeof(int),
-                          cudaMemcpyDeviceToHost));                 
+                next_.as<int>(), stream_);
+    CUDA_CHECK(cudaMemcpyAsync(host_next_.as(), next_.as(), sizeof(int),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
     return *host_next_.as<int32_t>();
 }

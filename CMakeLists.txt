@@ -24,6 +24,7 @@ if(BUILD_GPU)
 
     add_library(gpu_engine_core STATIC src/gpu/weights.cpp src/gpu/kernel.cu src/gpu/model.cpp)
     target_link_libraries(gpu_engine_core PUBLIC common CUDA::cudart)
+    target_compile_options(gpu_engine_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>)
 
     add_executable(gpu_chat tools/gpu_chat.cpp)
     target_link_libraries(gpu_chat PRIVATE gpu_engine_core)

@@ -17,7 +17,12 @@ struct GpuLayer {
 
 class GpuModel {
 public:
-    GpuModel(const GgufFile& g, int max_len, bool half);   
+    GpuModel(const GgufFile& g, int max_len, bool half);
+    ~GpuModel();
+    GpuModel(const GpuModel&) = delete;
+    GpuModel& operator=(const GpuModel&) = delete;
+
+    void use_graph(bool on) { use_graph_ = on; }   
     bool half() const { return half_; }    
 
     void forward(int32_t token);                   
@@ -29,6 +34,7 @@ public:
     const GpuConfig& config() const { return cfg_; }
     size_t weight_bytes() const { return w_.bytes(); }
     size_t cache_bytes() const { return kv_.size(); }
+    void use_fused(bool on) { fused_ = on; }      
 
 private:
     GpuConfig cfg_{};
@@ -36,13 +42,23 @@ private:
     int len_ = 0;                                  
     bool half_;   
     GpuWeights w_;
+    bool fused_ = true;
     std::vector<GpuLayer> layers_;
     const float* embd_ = nullptr;                  
     const float* out_norm_ = nullptr;
     const void* output_ = nullptr;
     DeviceBuffer kv_;                              
-    DeviceBuffer x_, h_, q_, k_, v_, att_, a_, b_, logits_;   
+    DeviceBuffer h_, q_, k_, v_, att_, a_, b_, logits_;   
     DeviceBuffer argmax_v_, argmax_i_, next_;      
-    PinnedBuffer host_logits_, host_next_;      
+    PinnedBuffer host_logits_, host_next_;    
+
+    void enqueue();                                // puts one token's work into the stream
+    void capture();                                // records enqueue() as a graph
+
+    cudaStream_t stream_ = nullptr;
+    cudaGraphExec_t graph_ = nullptr;
+    bool use_graph_ = true;
+    DeviceBuffer step_;                            // embedding row, then the position (int)
+    PinnedBuffer staging_;                         // the same layout, filled by the CPU
     void mv(const void* W, const float* x, float* y, int rows, int cols) const;
 };

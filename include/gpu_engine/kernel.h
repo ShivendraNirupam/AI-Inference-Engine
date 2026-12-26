@@ -4,6 +4,30 @@
 #include <cstddef>
 
 namespace gpu {
+
+    // One matrix in a fused matvec: y = W * x (or y += W * x)
+    struct MatvecJob {
+        const void* W;      // float or __half, depending on `half`
+        float* y;
+        int rows;
+    };
+
+    // Up to 3 matrices that share the same input x, in one launch.
+    // With add = true, each result is added to y instead of replacing it.
+    void matvec_multi(const MatvecJob* jobs, int n_jobs, const float* x, int cols,
+                  bool half, bool add, cudaStream_t s = 0);
+
+    // out[r] = SiLU(gate row r · x) * (up row r · x)
+    void gate_up_silu(const void* gate, const void* up, const float* x, float* out,
+                  int rows, int cols, bool half, cudaStream_t s = 0);
+
+    // For each query head: RMSNorm then RoPE, in place.
+    // For each KV head: RMSNorm and RoPE on k, then k and v are written to the cache at *pos.
+    void qk_norm_rope_store(float* q, const float* k, const float* v,
+                        const float* q_norm, const float* k_norm,
+                        float* k_cache, float* v_cache, const int* pos,
+                        int heads, int kv_heads, int head_dim, int max_len,
+                        float theta, float eps, cudaStream_t s = 0);
     
     // Y = W * X
     void matvec(const float* W, const float* x, float* y, int rows, int cols, cudaStream_t s = 0);
@@ -11,8 +35,8 @@ namespace gpu {
     // Normalise 'rows' vectors of length n. x and y may be same
     void rms_norm(const float* x, const float* w, float* y, int rows, int n, float eps, cudaStream_t s = 0);
 
-    // Rotates every head in x, which holds 'heads' vectors of length head_dim
-    void rope(float* x, int heads, int head_dim, int pos, float theta, cudaStream_t s = 0);
+    // Rotates every head in x; the position is read from GPU memory
+    void rope(float* x, int heads, int head_dim, const int* pos, float theta, cudaStream_t s = 0);
 
     // a = SiLU(a) * b
     void silu_mul(float* a, const float* b, int n, cudaStream_t s = 0);
@@ -20,13 +44,14 @@ namespace gpu {
     // x += y
     void add(float* x, const float* y, int n, cudaStream_t s = 0);
 
-    // Copies this token's keys and values into the cache at position pos
-    void store_kv(const float* k, const float* v, float* k_cache, float* v_cache, 
-                  int kv_heads, int head_dim, int pos, int max_len, cudaStream_t s = 0);
-    
-    // Attention for every query head over the first len positions of the cache
+    // Copies this token's keys and values into the cache at position *pos
+    void store_kv(const float* k, const float* v, float* k_cache, float* v_cache,
+              int kv_heads, int head_dim, const int* pos, int max_len, cudaStream_t s = 0);
+
+    // Attention for every query head over positions 0 .. *pos of the cache
     void attention(const float* q, const float* k_cache, const float* v_cache, float* out,
-                    int len, int max_len, int heads, int kv_heads, int head_dim, cudaStream_t s = 0);
+               const int* pos, int max_len, int heads, int kv_heads, int head_dim,
+               cudaStream_t s = 0);
 
     // Number of blocks used by argmax's first step; scratch buffers need this many entries
     constexpr int kArgmaxBlocks = 64;
